@@ -5,7 +5,7 @@
 // 最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
 import type { Codec } from "./api";
 import type { AvSync } from "./avsync";
-import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
+import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc, videoCanvasOptions } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
 import { imageSize, type VideoImage } from "./fit.ts";
 import type { VideoHeader } from "./media.ts";
@@ -349,7 +349,7 @@ export class VideoPlayer {
             // WebKit 画 VideoFrame 时可能忽略源矩形。按 1:1 画到包头大小的画布，靠画布边界
             // 裁掉右边和底部，重画、增强和 USB 输出都使用同一块有效画面，不读回像素。
             try {
-              crop ??= new OffscreenCanvas(width, height).getContext("2d", { alpha: false });
+              crop ??= new OffscreenCanvas(width, height).getContext("2d", videoCanvasOptions({ alpha: false }));
               if (!crop) throw new Error("no 2D canvas");
               crop.drawImage(frame, 0, 0);
               image = crop.canvas;

@@ -1,5 +1,6 @@
 // 控制台 Worker 的两个方向。摄像头每帧独立压缩后上行；屏幕只写有令牌保护的本机 socket。
 import type { CameraState } from "./api";
+import { videoCanvasOptions } from "./codec.ts";
 import { imageSize, type VideoImage } from "./fit.ts";
 
 /** 等比缩放，不裁剪。 */
@@ -31,7 +32,7 @@ export class WebcamEncoder {
         const now = performance.now();
         // 优先留给按键和画面确认。不要因为共享摄像头触发控制台的发送队列溢出。
         if (this.closed || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 128 * 1024 || now < this.nextAt) return;
-        this.ctx ??= new OffscreenCanvas(1280, 720).getContext("2d", { alpha: false })!;
+        this.ctx ??= new OffscreenCanvas(1280, 720).getContext("2d", videoCanvasOptions({ alpha: false }))!;
         fit(this.ctx, frame);
         const jpeg = await this.ctx.canvas.convertToBlob({ type: "image/jpeg", quality: 0.73 });
         if (jpeg.type !== "image/jpeg" || jpeg.size > 512 * 1024) throw new Error("bad webcam frame");

@@ -18,7 +18,7 @@ import * as media from "./media";
 import { MicEncoder } from "./mic-encoder";
 import { VideoPlayer } from "./video";
 import { installRiv } from "./riv";
-import { supportedWebDecoders } from "./codec";
+import { supportedWebDecoders, videoCanvasOptions } from "./codec";
 import type { RivBackend } from "./riv-module";
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -156,7 +156,7 @@ class View {
     const id = this.id;
     const video = new VideoPlayer({
       canvas,
-      ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
+      ctx: canvas.getContext("2d", videoCanvasOptions({ alpha: false, desynchronized: true }))!,
       sync: this.sync,
       requestKeyframe: () => this.requestKeyframe(stream),
       unsupported: (codec, rivVideo) => post({ t: "undecodable", id, codec, rivVideo }),

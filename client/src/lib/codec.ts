@@ -106,8 +106,13 @@ export function annexBToAvc(data: Uint8Array): { sps?: Uint8Array; pps?: Uint8Ar
 // Linux 上的 WebKitGTK：Annex-B 的 H.264 不能直接解码，一开始就用 AVC 格式。
 // 其它 WebView 默认用 Annex-B；如果实际解码失败，会自动改用 AVC 格式（见 markH264NeedsAvc）。
 const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
-const isWebKitGtk = /Linux/.test(ua) && /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua);
+const isWebKitGtk = isWebKitGtkUserAgent(ua);
 let needsAvc = isWebKitGtk;
+
+/** 是不是 Linux 上的 WebKitGTK（桌面版在 Linux 上用的 WebView）。网页版在 Linux 上跑在 Chrome / Edge 里，不算 */
+export function isWebKitGtkUserAgent(userAgent: string): boolean {
+  return /Linux/.test(userAgent) && /AppleWebKit/.test(userAgent) && !/Chrome|Chromium|Edg\//.test(userAgent);
+}
 
 /** H.264 是否需要转换为 AVC 格式再解码 */
 export function h264NeedsAvc(): boolean {
@@ -118,6 +123,16 @@ export function h264NeedsAvc(): boolean {
 export function markH264NeedsAvc() {
   if (!needsAvc) console.info("Annex-B H.264 isn't supported here, decoding as AVC");
   needsAvc = true;
+}
+
+// WebKitGTK 2.52 的 2D 画布默认用 Skia 的 GPU 绘制。在 Worker 里对 VideoFrame 调用 drawImage（画面每秒几十次）
+// 会让网页进程崩溃：Skia 资源缓存里的下标检查失败（进程因非法指令退出），有时是堆损坏。窗口内容就此定住。
+// willReadFrequently 让这块画布改用软件绘制，避开这条路径（1080p、60 帧时 CPU 占用不变）。
+// 其它 WebView 没有这个问题，照常用 GPU 绘制。
+
+/** Worker 里画视频帧的 2D 画布的属性（见上）：在 WebKitGTK 上加上 willReadFrequently */
+export function videoCanvasOptions(extra: CanvasRenderingContext2DSettings, webkitGtk = isWebKitGtk): CanvasRenderingContext2DSettings {
+  return webkitGtk ? { ...extra, willReadFrequently: true } : extra;
 }
 
 /** 常规格式按压缩率排序。都不可用时，RIV 仍然可以只传无损桌面。 */

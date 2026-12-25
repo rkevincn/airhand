@@ -7,6 +7,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { ACK_INTERVAL_MS, AckCoalescer, ackMessage } from "../src/lib/ack.ts";
 import { AvSync } from "../src/lib/avsync.ts";
 import { validControlCode } from "../src/lib/connection-form.ts";
+import { videoCanvasOptions } from "../src/lib/codec.ts";
 import * as media from "../src/lib/media.ts";
 
 /** 去掉 import / export 和类型，放进沙箱里跑 */
@@ -257,7 +258,7 @@ test("断开会话时解绑；与控制端服务的连接断了：等着的命�
   assert.equal(h.posted.filter((m) => m.t === "open").length, opened + 1, "过一会儿重连");
 });
 
-function workerHarness() {
+function workerHarness(opts: { webkitGtk?: boolean } = {}) {
   const posted: { m: any; transfer: unknown[] }[] = [];
   const sockets: any[] = [];
   const players: any[] = [];
@@ -284,6 +285,7 @@ function workerHarness() {
     WebSocket: FakeSocket,
     AckCoalescer, ackMessage, AvSync, media,
     supportedWebDecoders: async () => ["h264", "av1"],
+    videoCanvasOptions: (extra: object) => videoCanvasOptions(extra, !!opts.webkitGtk),
     AudioStream: class { push() {} reset() {} setPort() {} setExtraDelay() {} },
     // 麦克风的编码器：测试直接拿它的输出回调，当作编好了一包
     MicEncoder: class {
@@ -334,6 +336,15 @@ test("Worker：按视图上报 RIV 解码能力和失败的视频层格式", asy
   assert.deepEqual(plain(w.posted.at(-1)!.m), { t: "rivDecoders", id: 7, codecs: ["h264", "av1"] });
   w.players[0].options.unsupported("riv", "av1");
   assert.deepEqual(plain(w.posted.at(-1)!.m), { t: "undecodable", id: 7, codec: "riv", rivVideo: "av1" });
+});
+
+test("Worker：会话画布在 WebKitGTK 上用软件绘制（willReadFrequently），别的 WebView 照常用 GPU", () => {
+  const requested: unknown[] = [];
+  const canvas = { width: 16, height: 9, getContext: (_kind: string, options: unknown) => { requested.push(options); return {}; } };
+  workerHarness({ webkitGtk: true }).toWorker({ t: "view", id: 1, canvas });
+  assert.deepEqual(plain(requested[0]), { alpha: false, desynchronized: true, willReadFrequently: true });
+  workerHarness().toWorker({ t: "view", id: 1, canvas });
+  assert.deepEqual(plain(requested.at(-1)), { alpha: false, desynchronized: true });
 });
 
 test("Worker：媒体包按 ch 交给画面，画面一到就确认（sid 还不知道时等知道了再补），光标交给主线程", async () => {

@@ -1,5 +1,6 @@
 // 桌面端的原生 Rust 和浏览器的 riv-web 都使用 RIV CanvasDecoder 的同一份显示更新。
 import { imageSize, type VideoImage } from "./fit.ts";
+import { videoCanvasOptions } from "./codec.ts";
 import type { Codec } from "./api";
 import type { RivBackend } from "./riv-module";
 
@@ -104,7 +105,7 @@ export class RivDecoder {
     if (frame && w === width && h === height) return frame;
     if (frame) this.overlay = frame;
     if (w && !this.overlay) throw new Error("missing RIV video window");
-    this.ctx ??= new OffscreenCanvas(width, height).getContext("2d", { alpha: false });
+    this.ctx ??= new OffscreenCanvas(width, height).getContext("2d", videoCanvasOptions({ alpha: false }));
     if (!this.ctx) throw new Error("no RIV canvas");
     if (patch) this.ctx.putImageData(new ImageData(patch.pixels, patch.w, patch.h), patch.x, patch.y);
     this.patch = undefined;

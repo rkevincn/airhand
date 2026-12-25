@@ -1,7 +1,7 @@
 // H.264 Annex-B → AVC 转换（WebKitGTK 只能解码 AVC 格式）：`npm test`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { annexBToAvc, avcC, bestCodec, codecString, codecUsable, decoderSupport, splitAnnexB, supportedWebDecoders } from "../src/lib/codec.ts";
+import { annexBToAvc, avcC, bestCodec, codecString, codecUsable, decoderSupport, isWebKitGtkUserAgent, splitAnnexB, supportedWebDecoders, videoCanvasOptions } from "../src/lib/codec.ts";
 
 const SPS = [0x67, 0x42, 0xc0, 0x28, 0xda, 0x01];
 const PPS = [0x68, 0xce, 0x3c, 0x80];
@@ -34,6 +34,24 @@ test("非关键帧：多个 slice 都保留", () => {
 test("avcC：profile/level 来自 SPS，NAL 长度字段 4 字节", () => {
   const c = Array.from(avcC(new Uint8Array(SPS), new Uint8Array(PPS)));
   assert.deepEqual(c, [1, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0, SPS.length, ...SPS, 1, 0, PPS.length, ...PPS]);
+});
+
+test("WebKitGTK：只有它给画视频帧的画布加 willReadFrequently（改用软件绘制，见 videoCanvasOptions）", () => {
+  // Tauri 桌面版在 Linux 上
+  assert.ok(isWebKitGtkUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"));
+  // 网页版在 Linux 上的 Chrome / Edge
+  assert.ok(!isWebKitGtkUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"));
+  assert.ok(!isWebKitGtkUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"));
+  // 其它系统的 WebView
+  assert.ok(!isWebKitGtkUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"));
+  assert.ok(!isWebKitGtkUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"));
+
+  // 会话画布、AV1 裁剪画布、RIV 叠加画布、摄像头画布：WebKitGTK 上多出 willReadFrequently，其余属性不变
+  assert.deepEqual(videoCanvasOptions({ alpha: false, desynchronized: true }, true), { alpha: false, desynchronized: true, willReadFrequently: true });
+  assert.deepEqual(videoCanvasOptions({ alpha: false }, true), { alpha: false, willReadFrequently: true });
+  // 别的 WebView 照常用 GPU 绘制：属性原样返回
+  const extra = { alpha: false, desynchronized: true };
+  assert.equal(videoCanvasOptions(extra, false), extra);
 });
 
 test("编码格式优先级：AV1 > HEVC > H.264，取双方都支持的里最好的", () => {
