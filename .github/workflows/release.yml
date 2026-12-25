@@ -77,6 +77,8 @@ defaults:
 jobs:
   prepare:
     name: Prepare
+    # 上游的全平台发布流程（macOS / iOS 用上游自己的编译机）。fork 里用 fork-deb.yml，这里直接跳过
+    if: github.repository == 'sqlpxc/airhand'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

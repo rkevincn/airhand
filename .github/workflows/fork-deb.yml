@@ -1,0 +1,270 @@
+# 这个 fork 专用：跟着上游走，保留自己的提交（补丁），在 GitHub 上编译 Linux 的 deb，发布到这个仓库的 Releases。
+# 装了它的电脑从这个仓库的 Releases 检查更新（编译时 AIRHAND_UPDATE_REPO = 这个仓库）。
+#
+#   main = 上游的 main + 这个仓库自己的提交。
+#   每 6 小时合并一次上游的 main（只合并，不改写历史）。上游的改动和自己的提交冲突时，合并这一步会失败：
+#   在本地执行 git fetch upstream && git merge upstream/main，解决冲突后推送到 main。
+#
+# 什么时候编译、发布：main 上最新的正式版 tag 变了（上游发了新版本），或者这个仓库自己的提交变了。
+# 编译的是 main 当时的代码，版本号取 main 上最新的正式版 tag（vX.Y.Z；预发布版 -rc.N 不算）。
+# 同名的 Release 已经是这次的内容时跳过；手动运行时勾选 rebuild 可以强制重新编译并替换文件。
+# 注意版本号和上游相同：只改了自己的提交而上游没发新版时，装了旧的同版本 deb 的电脑不会收到更新，要手动重装。
+#
+# 推送到 main 和 fork/** 分支时也会运行。fork/** 分支只编译、把 deb 作为 Artifact 上传（试编译用），
+# 不同步上游、不发布。
+#
+# 需要的仓库配置（Settings → Secrets and variables → Actions → Secrets）：
+#   AIRHAND_SERVER      中转服务器地址 host:port，编译进客户端作为默认值
+#   AIRHAND_SERVER_FP   服务器证书的 SHA-256 指纹（64 位十六进制）
+# 和 release.yml 不同，这里放在 Secrets 而不是 Variables：公开仓库的 Actions 日志谁都看得到，
+# Secrets 的值在日志里自动打码。不要在任何步骤里打印它们。
+# 不配置更新签名的密钥：发布出来的客户端只支持直连 GitHub 更新（见 docs/building.zh-CN.md 的"自动更新"）。
+name: Fork deb
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: "即使 Release 已经是这次的内容也重新编译并替换文件"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+      - "fork/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AIRHAND_SERVER: ${{ secrets.AIRHAND_SERVER }}
+  AIRHAND_SERVER_FP: ${{ secrets.AIRHAND_SERVER_FP }}
+  # 发布出来的客户端从这个仓库的 Releases 更新
+  AIRHAND_UPDATE_REPO: ${{ github.repository }}
+  AIRHAND_UPSTREAM: https://github.com/sqlpxc/airhand.git
+  CARGO_TERM_COLOR: always
+  DEBIAN_FRONTEND: noninteractive
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    name: Sync with upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      key: ${{ steps.meta.outputs.key }}
+      skip: ${{ steps.meta.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Add upstream
+        run: |
+          git remote add upstream "$AIRHAND_UPSTREAM"
+          git fetch upstream --tags
+
+      # fork/** 分支是试编译，保持原样
+      - name: Merge upstream/main into main
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          before="$(git rev-parse HEAD)"
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::上游的改动和这个仓库的提交有冲突：在本地执行 git fetch upstream && git merge upstream/main，解决冲突后推送到 main"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+            # 用 GITHUB_TOKEN 推送不会触发其它流程，这个流程自己接着编译
+            git push origin HEAD:main
+          fi
+
+      - name: Decide what to build
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          tag="$(git tag --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          if [ -z "$tag" ]; then
+            echo "::error::No stable release tag (vX.Y.Z) reachable from HEAD"
+            exit 1
+          fi
+          version="${tag#v}"
+          # 这个仓库自己的提交：在 HEAD 里、不在上游的 main 里（合并提交不算）
+          own="$(git log --no-merges --format=%H upstream/main..HEAD)"
+          # 同一个 tag 加同一组自己的提交，编出来是一样的
+          key="$(printf '%s\n%s\n' "$tag" "$own" | sha256sum | cut -c1-12)"
+          skip=false
+          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$REBUILD" != "true" ]; then
+            # Release 的说明里记着上次编译的标识
+            if gh release view "$tag" --json body --jq .body 2>/dev/null | grep -q "fork-deb-key: $key"; then
+              skip=true
+            fi
+          fi
+          upstream_repo="${AIRHAND_UPSTREAM##*github.com/}"
+          upstream_repo="${upstream_repo%.git}"
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "key=$key"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Fork deb"
+            echo
+            echo "- Version: $tag"
+            echo "- Build key: \`$key\`"
+            echo "- Commit: \`$(git rev-parse HEAD)\`"
+            echo "- Own commits: $(printf '%s\n' "$own" | grep -c . || true)"
+            echo "- Skip: $skip"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Release 的说明。第一行的注释记着这次编译的标识，不显示在页面上
+          {
+            echo "<!-- fork-deb-key: $key -->"
+            echo
+            echo "基于上游 [$upstream_repo $tag](https://github.com/$upstream_repo/releases/tag/$tag) 的代码，加上这个仓库自己的提交，由 GitHub Actions 编译。"
+            echo
+            echo "- 编译自 \`${GITHUB_REPOSITORY}@$(git rev-parse --short HEAD)\`"
+            echo "- 装了这个包的电脑从这个仓库的 Releases 检查更新"
+            echo
+            echo "## 这个仓库相对上游多出的提交"
+            echo
+            if [ -n "$own" ]; then
+              git log --no-merges --format='- `%h` %s' upstream/main..HEAD
+            else
+              echo "无"
+            fi
+            echo
+            echo "## 安装"
+            echo
+            echo '```sh'
+            echo "sudo apt install ./Airhand_${version}_linux-x64.deb"
+            echo '```'
+          } > notes.md
+
+      # Release 挂在和上游同名的 tag 上（客户端按 tag 名找安装包）。fork 里还没有这个 tag 时推送上游的那个
+      - name: Push the release tag
+        if: github.ref == 'refs/heads/main' && steps.meta.outputs.skip != 'true'
+        run: git push origin "refs/tags/${TAG}"
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/upload-artifact@v7
+        if: steps.meta.outputs.skip != 'true'
+        with:
+          name: fork-notes
+          path: notes.md
+          if-no-files-found: error
+
+  # 和 release.yml 的 Linux 作业相同：在 Debian 12 里编译（glibc 2.36），装得上 Debian 12+、Ubuntu 24.04+
+  build:
+    name: Linux x64
+    needs: sync
+    if: ${{ needs.sync.outputs.skip != 'true' }}
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.sync.outputs.version }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git file build-essential cmake pkg-config nasm \
+            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - name: Build
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp client/src-tauri/target/release/bundle/deb/*.deb "dist/Airhand_${VERSION}_linux-x64.deb"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: [sync, build]
+    # fork/** 分支只编译不发布
+    if: ${{ needs.sync.outputs.skip != 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.sync.outputs.version }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x64
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: fork-notes
+          path: meta
+
+      # 客户端不配置更新公钥时，用 GitHub 给的摘要或 SHA256SUMS.txt 核对下载的文件
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum "Airhand_${VERSION}_linux-x64.deb" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # 先建草稿、传完文件再公开：订阅者不会看到缺文件的 Release。重新运行时覆盖已有的文件
+      - name: Publish
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "Airhand $TAG" --notes-file meta/notes.md
+          else
+            gh release edit "$TAG" --notes-file meta/notes.md
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --prerelease=false --latest
