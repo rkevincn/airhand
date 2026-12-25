@@ -5,8 +5,14 @@
 #   每 6 小时合并一次上游的 main（只合并，不改写历史）。上游的改动和自己的提交冲突时，合并这一步会失败：
 #   在本地执行 git fetch upstream && git merge upstream/main，解决冲突后推送到 main。
 #
-# 什么时候编译、发布：main 上最新的正式版 tag 变了（上游发了新版本），或者这个仓库自己的提交变了。
-# 编译的是 main 当时的代码，版本号取 main 上最新的正式版 tag（vX.Y.Z；预发布版 -rc.N 不算）。
+#   Actions 的默认令牌（GITHUB_TOKEN）不允许创建或修改工作流文件，所以：
+#   * 上游的改动碰了 .github/workflows/ 时，不走 git push，改用 GitHub 自己的"同步 fork"接口
+#     （和仓库首页的 Sync fork 按钮相同，由 GitHub 在服务器上合并）。接口也不行时流程失败，需要手动同步一次。
+#   * Release 的 tag 通过 Releases 接口创建（建在编译的那个提交上），不用 git push 推 tag。
+#   * 上游的 tag 放在单独的命名空间里（refs/tags/upstream/*），和这里发布的同名 tag 互不覆盖。
+#
+# 什么时候编译、发布：main 上最新的上游正式版 tag 变了（上游发了新版本），或者这个仓库自己的提交变了。
+# 编译的是 main 当时的代码，版本号取最新的上游正式版 tag（vX.Y.Z；预发布版 -rc.N 不算）。
 # 同名的 Release 已经是这次的内容时跳过；手动运行时勾选 rebuild 可以强制重新编译并替换文件。
 # 注意版本号和上游相同：只改了自己的提交而上游没发新版时，装了旧的同版本 deb 的电脑不会收到更新，要手动重装。
 #
@@ -75,11 +81,13 @@ jobs:
       - name: Add upstream
         run: |
           git remote add upstream "$AIRHAND_UPSTREAM"
-          git fetch upstream --tags
+          git fetch upstream '+refs/heads/*:refs/remotes/upstream/*' '+refs/tags/*:refs/tags/upstream/*'
 
       # fork/** 分支是试编译，保持原样
       - name: Merge upstream/main into main
         if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -89,9 +97,28 @@ jobs:
             git diff --name-only --diff-filter=U
             exit 1
           fi
-          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+          [ "$(git rev-parse HEAD)" != "$before" ] || exit 0
+
+          if [ -z "$(git diff --name-only "$before" HEAD -- .github/workflows)" ]; then
             # 用 GITHUB_TOKEN 推送不会触发其它流程，这个流程自己接着编译
             git push origin HEAD:main
+            exit 0
+          fi
+
+          # 上游改了工作流文件，GITHUB_TOKEN 推送不了这种改动：改用 GitHub 的"同步 fork"接口，由 GitHub 在服务器上合并
+          echo "上游的改动包含工作流文件，改用 merge-upstream 接口同步"
+          git reset -q --hard "$before"
+          if resp="$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main 2>&1)"; then
+            echo "merge-upstream: $resp" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::自动同步失败（$resp）。请在 GitHub 仓库首页点 Sync fork → Update branch，或在本地执行 git fetch upstream && git merge upstream/main && git push origin main"
+            exit 1
+          fi
+          git fetch -q origin main
+          git reset -q --hard FETCH_HEAD
+          if [ "$(git rev-parse HEAD)" = "$before" ]; then
+            echo "::error::同步接口没有更新 main，请手动同步（仓库首页 Sync fork → Update branch）"
+            exit 1
           fi
 
       - name: Decide what to build
@@ -101,11 +128,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REBUILD: ${{ inputs.rebuild }}
         run: |
-          tag="$(git tag --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
-          if [ -z "$tag" ]; then
-            echo "::error::No stable release tag (vX.Y.Z) reachable from HEAD"
+          # 最新的上游正式版 tag（已包含在 HEAD 里的）
+          utag="$(git tag --merged HEAD --list 'upstream/v*' --sort=-v:refname | grep -E '^upstream/v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          if [ -z "$utag" ]; then
+            echo "::error::No stable upstream release tag (vX.Y.Z) reachable from HEAD"
             exit 1
           fi
+          tag="v${utag#upstream/v}"
           version="${tag#v}"
           # 这个仓库自己的提交：在 HEAD 里、不在上游的 main 里（合并提交不算）
           own="$(git log --no-merges --format=%H upstream/main..HEAD)"
@@ -160,13 +189,6 @@ jobs:
             echo "sudo apt install ./Airhand_${version}_linux-x64.deb"
             echo '```'
           } > notes.md
-
-      # Release 挂在和上游同名的 tag 上（客户端按 tag 名找安装包）。fork 里还没有这个 tag 时推送上游的那个
-      - name: Push the release tag
-        if: github.ref == 'refs/heads/main' && steps.meta.outputs.skip != 'true'
-        run: git push origin "refs/tags/${TAG}"
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
 
       - uses: actions/upload-artifact@v7
         if: steps.meta.outputs.skip != 'true'
@@ -238,6 +260,7 @@ jobs:
     env:
       VERSION: ${{ needs.sync.outputs.version }}
       TAG: ${{ needs.sync.outputs.tag }}
+      SHA: ${{ needs.sync.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -258,11 +281,12 @@ jobs:
           sha256sum "Airhand_${VERSION}_linux-x64.deb" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      # 先建草稿、传完文件再公开：订阅者不会看到缺文件的 Release。重新运行时覆盖已有的文件
+      # 先建草稿、传完文件再公开：订阅者不会看到缺文件的 Release。重新运行时覆盖已有的文件。
+      # tag 通过 Releases 接口建在编译的那个提交上（客户端按 tag 名找安装包）
       - name: Publish
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --draft --verify-tag --title "Airhand $TAG" --notes-file meta/notes.md
+            gh release create "$TAG" --target "$SHA" --draft --title "Airhand $TAG" --notes-file meta/notes.md
           else
             gh release edit "$TAG" --notes-file meta/notes.md
           fi
