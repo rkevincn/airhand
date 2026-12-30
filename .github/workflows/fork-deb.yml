@@ -1,6 +1,8 @@
 # 这个 fork 专用：跟着上游走，保留自己的提交（补丁），在 GitHub 上编译 Linux 的 deb，发布到这个仓库的 Releases。
 # 装了它的电脑从这个仓库的 Releases 检查更新（编译时 AIRHAND_UPDATE_REPO = 这个仓库）。
 #
+# 上游 0.6 起 Linux 桌面版是原生应用（desktop/），编译方式和 release.yml 的 Linux 作业相同。
+#
 #   main = 上游的 main + 这个仓库自己的提交。
 #   每 6 小时合并一次上游的 main（只合并，不改写历史）。上游的改动和自己的提交冲突时，合并这一步会失败：
 #   在本地执行 git fetch upstream && git merge upstream/main，解决冲突后推送到 main。
@@ -11,8 +13,10 @@
 #   * Release 的 tag 通过 Releases 接口创建（建在编译的那个提交上），不用 git push 推 tag。
 #   * 上游的 tag 放在单独的命名空间里（refs/tags/upstream/*），和这里发布的同名 tag 互不覆盖。
 #
-# 什么时候编译、发布：main 上最新的上游正式版 tag 变了（上游发了新版本），或者这个仓库自己的提交变了。
-# 编译的是 main 当时的代码，版本号取最新的上游正式版 tag（vX.Y.Z；预发布版 -rc.N 不算）。
+# 什么时候编译、发布：main 里最新的上游 tag 变了（上游发了新版本），或者这个仓库自己的提交变了。
+#   上游的正式版（vX.Y.Z）在这里也发成正式版，标为 Latest。
+#   上游的预发布版（vX.Y.Z-rc.N）在这里也发成 Pre-release：只有把更新通道切到"预发布版"的电脑才会收到。
+# 编译的是 main 当时的代码（所以会带着上游还没发布的改动），版本号和文件名用那个最新的 tag。
 # 同名的 Release 已经是这次的内容时跳过；手动运行时勾选 rebuild 可以强制重新编译并替换文件。
 # 注意版本号和上游相同：只改了自己的提交而上游没发新版时，装了旧的同版本 deb 的电脑不会收到更新，要手动重装。
 #
@@ -70,6 +74,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
       key: ${{ steps.meta.outputs.key }}
       skip: ${{ steps.meta.outputs.skip }}
     steps:
@@ -117,7 +122,7 @@ jobs:
           git fetch -q origin main
           git reset -q --hard FETCH_HEAD
           if [ "$(git rev-parse HEAD)" = "$before" ]; then
-            echo "::error::同步接口没有更新 main，请手动同步（仓库首页 Sync fork → Update branch）"
+            echo "::error::同步接口没有更新 main，需要手动同步（仓库首页 Sync fork → Update branch）"
             exit 1
           fi
 
@@ -128,14 +133,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REBUILD: ${{ inputs.rebuild }}
         run: |
-          # 最新的上游正式版 tag（已包含在 HEAD 里的）
-          utag="$(git tag --merged HEAD --list 'upstream/v*' --sort=-v:refname | grep -E '^upstream/v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          # 最新的上游 tag（正式版或预发布版，已包含在 HEAD 里的）。
+          # versionsort.suffix=-rc：同一版本号的预发布版排在正式版前面，正式版发出来之后才算最新
+          utag="$(git -c versionsort.suffix=-rc tag --merged HEAD --list 'upstream/v*' --sort=-v:refname \
+            | grep -E '^upstream/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' | head -n 1 || true)"
           if [ -z "$utag" ]; then
-            echo "::error::No stable upstream release tag (vX.Y.Z) reachable from HEAD"
+            echo "::error::No upstream release tag (vX.Y.Z or vX.Y.Z-rc.N) reachable from HEAD"
             exit 1
           fi
           tag="v${utag#upstream/v}"
           version="${tag#v}"
+          case "$tag" in
+            *-rc.*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
           # 这个仓库自己的提交：在 HEAD 里、不在上游的 main 里（合并提交不算）
           own="$(git log --no-merges --format=%H upstream/main..HEAD)"
           # 同一个 tag 加同一组自己的提交，编出来是一样的
@@ -153,13 +164,14 @@ jobs:
             echo "sha=$(git rev-parse HEAD)"
             echo "tag=$tag"
             echo "version=$version"
+            echo "prerelease=$prerelease"
             echo "key=$key"
             echo "skip=$skip"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Fork deb"
             echo
-            echo "- Version: $tag"
+            echo "- Version: $tag (pre-release: $prerelease)"
             echo "- Build key: \`$key\`"
             echo "- Commit: \`$(git rev-parse HEAD)\`"
             echo "- Own commits: $(printf '%s\n' "$own" | grep -c . || true)"
@@ -170,10 +182,13 @@ jobs:
           {
             echo "<!-- fork-deb-key: $key -->"
             echo
-            echo "基于上游 [$upstream_repo $tag](https://github.com/$upstream_repo/releases/tag/$tag) 的代码，加上这个仓库自己的提交，由 GitHub Actions 编译。"
+            echo "基于上游 [$upstream_repo $tag](https://github.com/$upstream_repo/releases/tag/$tag) 之后的代码，加上这个仓库自己的提交，由 GitHub Actions 编译。"
             echo
-            echo "- 编译自 \`${GITHUB_REPOSITORY}@$(git rev-parse --short HEAD)\`"
+            echo "- 编译自 \`${GITHUB_REPOSITORY}@$(git rev-parse --short HEAD)\`（可能带有上游在 $tag 之后还没发布的改动）"
             echo "- 装了这个包的电脑从这个仓库的 Releases 检查更新"
+            if [ "$prerelease" = true ]; then
+              echo "- 这是预发布版：只有把更新通道切到\"预发布版\"的电脑才会收到它"
+            fi
             echo
             echo "## 这个仓库相对上游多出的提交"
             echo
@@ -204,50 +219,45 @@ jobs:
     if: ${{ needs.sync.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     container: debian:bookworm
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.sync.outputs.version }}
     steps:
-      - name: Install build dependencies
+      - name: Install checkout and packaging tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git file build-essential cmake pkg-config nasm \
-            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+            ca-certificates curl git file dpkg-dev desktop-file-utils python3-yaml
 
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.sync.outputs.sha }}
 
+      - name: Install Linux build dependencies
+        run: xargs apt-get install -y --no-install-recommends < packaging/linux/build-deps.txt
+
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      - name: Build
-        working-directory: client
-        run: |
-          npm ci --no-audit --no-fund
-          npx tauri build
+      - name: Check release scripts and package metadata
+        run: python3 .github/scripts/check-packaging.py
 
-      - name: Collect
+      - name: Build and package
         run: |
-          mkdir -p dist
-          cp client/src-tauri/target/release/bundle/deb/*.deb "dist/Airhand_${VERSION}_linux-x64.deb"
-          ls -l dist
+          desktop-file-validate packaging/linux/airhand.desktop
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          bash packaging/linux/build.sh
 
       - uses: actions/upload-artifact@v7
         with:
           name: linux-x64
-          path: dist/*
+          path: dist/Airhand_${{ env.VERSION }}_linux-x64.deb
           if-no-files-found: error
 
   release:
@@ -261,6 +271,7 @@ jobs:
       VERSION: ${{ needs.sync.outputs.version }}
       TAG: ${{ needs.sync.outputs.tag }}
       SHA: ${{ needs.sync.outputs.sha }}
+      PRERELEASE: ${{ needs.sync.outputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -282,13 +293,15 @@ jobs:
           cat SHA256SUMS.txt
 
       # 先建草稿、传完文件再公开：订阅者不会看到缺文件的 Release。重新运行时覆盖已有的文件。
-      # tag 通过 Releases 接口建在编译的那个提交上（客户端按 tag 名找安装包）
+      # tag 通过 Releases 接口建在编译的那个提交上（客户端按 tag 名找安装包）。
+      # 正式版标成 Latest；预发布版标成 Pre-release，只有预发布通道的电脑才会看到
       - name: Publish
         run: |
+          if [ "$PRERELEASE" = true ]; then latest=false; else latest=true; fi
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             gh release create "$TAG" --target "$SHA" --draft --title "Airhand $TAG" --notes-file meta/notes.md
           else
             gh release edit "$TAG" --notes-file meta/notes.md
           fi
           gh release upload "$TAG" dist/* --clobber
-          gh release edit "$TAG" --draft=false --prerelease=false --latest
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$latest"
