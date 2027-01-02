@@ -209,7 +209,7 @@ impl Cursor {
             Output::Video
         } else if self.hidden() {
             // An actual lock hides the pointer natively. Until then, and
-            // after Esc, a remote hide is not permission to remove it.
+            // after a pause, a remote hide is not permission to remove it.
             Output::System
         } else {
             Output::Shape
@@ -257,7 +257,7 @@ impl Remote {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cursor.receive(&packet).is_none() {
+        if self.cursor.receive(&packet).is_none() || !self.selected {
             return;
         }
         self.sync_mouse(false, w, cx);
@@ -293,6 +293,7 @@ impl Remote {
             || self.dock.quality.adjusting()
             || self.settings.video_paused
             || self.locked()
+            || self.mouse.paused()
             || output == Output::System
         {
             self.cursor.pointer.clear();

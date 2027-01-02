@@ -212,8 +212,8 @@ impl Drag {
 }
 
 impl Dock {
-    pub(super) fn new(window: &Window, cx: &mut Context<Remote>) -> Self {
-        cx.observe_global_in::<Toolbar>(window, |this, _, cx| {
+    pub(super) fn new(cx: &mut Context<Remote>) -> Self {
+        cx.observe_global::<Toolbar>(|this, cx| {
             if this.dock.toolbar.edge != cx.global::<Toolbar>().edge {
                 this.dock.anchor = None;
             }
@@ -355,7 +355,7 @@ impl Remote {
             || self.dock.panel.is_some()
             || self.access.confirming()
             || self.access.pending()
-            || self.tools.capture_active()
+            || self.tools.forwarding_enabled()
             || self.mouse.capturing()
             || self.screen_state().is_some()
             || self.has_notice()
@@ -656,12 +656,12 @@ impl Remote {
         title: &'static str,
         cx: &Context<Self>,
     ) -> Button {
-        let active = self.dock.panel.map(Panel::root) == Some(panel)
-            || (panel == Panel::More && self.dock.panel.is_none() && self.tools.capture_active());
+        let active = self.dock.panel.map(Panel::root) == Some(panel);
         action(cx, id, glyph, title)
             .aria_expanded(active)
             .when(
                 active
+                    || (panel == Panel::More && self.tools.forwarding_enabled())
                     || (panel == Panel::Mouse && self.mouse.capturing())
                     || (panel == Panel::Keyboard
                         && self.keyboard.locked()
@@ -767,7 +767,7 @@ impl Remote {
             } else if self.keyboard.shortcuts_paused() {
                 (
                     tr(
-                        "快捷键已暂停，点击画面恢复",
+                        "键盘接管已暂停，点击画面恢复",
                         "Paused · Click video to resume",
                     ),
                     tr("已暂停", "Paused"),
@@ -783,14 +783,17 @@ impl Remote {
             } else if self.keyboard.shortcut_pending() {
                 (
                     tr(
-                        "等待系统允许接管 · Esc 取消",
-                        "Waiting for permission · Esc cancels",
+                        "等待系统允许接管 · 长按 Ctrl+Alt+Shift 取消",
+                        "Waiting for permission · Hold Ctrl+Alt+Shift to cancel",
                     ),
                     tr("等待中", "Waiting"),
                 )
             } else if self.keyboard.locked() {
                 (
-                    tr("快捷键发往远端 · Esc 暂停", "Forwarding · Esc to pause"),
+                    tr(
+                        "键盘接管中 · 长按 Ctrl+Alt+Shift 暂停",
+                        "Keyboard captured · Hold Ctrl+Alt+Shift to pause",
+                    ),
                     tr("接管中", "Active"),
                 )
             } else {
@@ -905,6 +908,10 @@ impl Remote {
         if let Some(mic) = self.mic_button(sid, cx) {
             bar.push(mic);
         }
+        #[cfg(windows)]
+        if let Some(camera) = self.camera_button(sid, cx) {
+            bar.push(camera);
+        }
         if self.in_control_mode()
             && let Some(state @ (PrivacyState::On | PrivacyState::Off | PrivacyState::ScreenOnly)) =
                 self.privacy
@@ -952,21 +959,13 @@ impl Remote {
                 })),
         );
         let fullscreen = window.is_fullscreen();
-        let (glyph, title, label) = if fullscreen {
-            (
-                "minimize-2",
-                tr("退出全屏 (F11)", "Exit fullscreen (F11)"),
-                tr("退出全屏", "Exit fullscreen"),
-            )
+        let (glyph, label) = if fullscreen {
+            ("minimize-2", tr("退出全屏", "Exit fullscreen"))
         } else {
-            (
-                "maximize-2",
-                tr("全屏 (F11)", "Fullscreen (F11)"),
-                tr("全屏", "Full screen"),
-            )
+            ("maximize-2", tr("全屏", "Full screen"))
         };
         bar.caption(
-            action(cx, "fullscreen", glyph, title).on_click(cx.listener(|this, _, w, cx| {
+            action(cx, "fullscreen", glyph, label).on_click(cx.listener(|this, _, w, cx| {
                 this.launch.session.auto_fullscreen = false;
                 w.toggle_fullscreen();
                 w.focus(&this.focus, cx);
@@ -982,12 +981,8 @@ impl Remote {
             },
         );
         bar.push(
-            danger(action(cx, "disconnect", "x", disconnect), cx).on_click(cx.listener(
-                |this, _, w, _| {
-                    this.close_media(w);
-                    w.remove_window();
-                },
-            )),
+            danger(action(cx, "disconnect", "x", disconnect), cx)
+                .on_click(cx.listener(|this, _, w, cx| this.disconnect(w, cx))),
         );
         bar
     }

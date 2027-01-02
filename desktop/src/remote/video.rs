@@ -31,17 +31,9 @@ impl Remote {
         let Some(media) = self.media.upgrade() else {
             return false;
         };
-        let surface = Surface::new(
-            window,
-            stream == 0
-                && matches!(
-                    self.launch.mode,
-                    ConnectionMode::Control | ConnectionMode::Watch
-                )
-                && !self.stitch
-                && self.launch.device.view_style != Some(airhand_profile::ViewStyle::Native),
-        );
-        if let Err(e) = media.start_decoder(stream, &surface, first_seq, self.settings.fps) {
+        let surface = self.new_surface(stream, window);
+        if let Err(e) = media.start_decoder(stream, &surface, first_seq, self.stream_settings().fps)
+        {
             surface.retire(window);
             self.close_media(window);
             self.phase = Phase::Failed(Problem::failed(e));
@@ -54,6 +46,19 @@ impl Remote {
             self.send(Command::Keyframe { sid, stream });
         }
         true
+    }
+
+    pub(super) fn new_surface(&self, stream: u8, window: &Window) -> Surface {
+        Surface::new(
+            window,
+            stream == 0
+                && matches!(
+                    self.launch.mode,
+                    ConnectionMode::Control | ConnectionMode::Watch
+                )
+                && !self.stitch
+                && self.launch.device.view_style != Some(airhand_profile::ViewStyle::Native),
+        )
     }
 
     pub(super) fn select_display(&mut self, sid: u32, index: u8, stitch: bool) {
@@ -77,7 +82,6 @@ impl Remote {
             self.stop_annotation();
             if !self.screens.shown.is_empty() {
                 self.release();
-                self.stop_capture();
             }
         }
         if self.screens.shown != next.shown || self.screens.bindings != next.bindings {
@@ -235,6 +239,7 @@ impl Remote {
         // A stationary pointer still moves across the host while panning.
         // Keep remote hover and held-button drags in sync with the new view.
         if moved
+            && !self.mouse.paused()
             && self.interactive()
             && let Some(position) = hit_test(&self.tiles, window.mouse_position())
         {
@@ -256,7 +261,9 @@ impl Remote {
         }
         el = el
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, w, cx| {
-                if this.dock.blocks(event.position) && !this.locked() {
+                if (this.mouse.paused() && !this.annotation.active())
+                    || (this.dock.blocks(event.position) && !this.locked())
+                {
                     this.mouse.stop_motion();
                     return;
                 }
@@ -289,23 +296,25 @@ impl Remote {
                     return;
                 }
                 w.focus(&this.focus, cx);
-                if event.button == MouseButton::Left
-                    && hit_test(&this.tiles, event.position).is_some()
-                {
-                    this.keyboard.resume_shortcuts();
-                    this.check_keyboard(w, cx);
-                    cx.notify();
-                }
                 if this.annotation.active() {
                     if w.is_window_active() && event.button == MouseButton::Left {
                         this.annotate_pointer(event.position, Some(true), cx);
                     }
                     return;
                 }
+                if event.button == MouseButton::Left
+                    && this.viewport(w).contains(event.position)
+                    && hit_test(&this.tiles, event.position).is_some()
+                    && this.resume_capture(w, cx)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 this.mouse_button(event.button, event.position, true, w, cx);
             }))
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, w, _| {
-                if !w.is_window_active() {
+                if !w.is_window_active() || this.mouse.paused() {
                     return;
                 }
                 let wheel = input::wheel(event.delta);
